@@ -1,30 +1,36 @@
 /**
- * Parts Price Puller — Willard scheduled scraper v2.0.0
+ * Parts Price Puller — Willard scheduled scraper v3.0.0
  *
- * Logs into CrazyParts with Playwright and pushes prices to the SELF-HOSTED site
- * (pricing.thvjq.com.au). No Google Apps Script anywhere.
+ * Logs into CrazyParts with Playwright and pushes prices to SOS POS.
  *
- * Config — devices, parts, queries, pins, schedule, rate limits — comes from
- * GET {SITE_URL}/api/config, which the web app renders from config/*.yml. That keeps
- * one YAML parser in one place: edit the YAML in git, the web app reloads it, and the
- * next scraper tick sees the change without a redeploy.
+ * WHAT CHANGED IN v3: the config no longer comes from config/*.yml in this repo. It comes
+ * from GET {SITE_URL}/api/pricing/config, built from SOS POS's own DeviceCatalogue.
+ *
+ * That was the whole point. The YAML was a second device list: a handset added at the
+ * counter never got priced, because nothing here knew it existed. Now adding a device to
+ * the catalogue is all it takes — the next pull searches for it.
+ *
+ * v3 also takes work. SOS POS cannot reach this container, so a "pull now" press from the
+ * app parks a row and this polls for it once a minute, reporting progress back so the
+ * panel can show a bar rather than a shrug.
  *
  * Pull order:
  *   1. PINS  — every pinned cell is re-priced from its exact product/variant id.
  *   2. QUERY — only if PULL_UNPINNED=1: remaining cells get the old fuzzy search.
  *      Off by default, because fuzzy matching is what the pin workflow replaced.
  *
- * ENV (see .env.example): SITE_URL, INGEST_KEY, CP_USER, CP_PASS, TZ,
- *                         RUN_NOW=1, PULL_UNPINNED=1
+ * ENV: SITE_URL (the SOS POS base URL), SOS_USER / SOS_PASS (the price-puller service
+ *      account), CP_USER, CP_PASS, TZ, RUN_NOW=1, PULL_UNPINNED=1
  */
 const { chromium } = require('playwright');
 
 const SITE_URL = (process.env.SITE_URL || '').replace(/\/+$/, '');
-const INGEST_KEY = process.env.INGEST_KEY || '';
+const SOS_USER = process.env.SOS_USER || '';
+const SOS_PASS = process.env.SOS_PASS || '';
 const PULL_UNPINNED = process.env.PULL_UNPINNED === '1';
 
-if (!SITE_URL || !INGEST_KEY) {
-  console.error('FATAL: SITE_URL and INGEST_KEY must be set (see .env.example).');
+if (!SITE_URL || !SOS_USER || !SOS_PASS) {
+  console.error('FATAL: SITE_URL, SOS_USER and SOS_PASS must be set.');
   process.exit(1);
 }
 
@@ -141,13 +147,44 @@ async function cpFetchProducts(page, site, query, maxResults) {
   return out;
 }
 
-// ---------------- Site API ----------------
-async function api(method, path, body) {
+// ---------------- SOS POS API ----------------
+//
+// Auth is a normal session cookie from a service account, not an API key. SOS POS serves 26
+// live stores, and adding a second way in — a shared secret checked by hand on a few routes —
+// is a bigger risk than reusing the login path that is already there and already tested. If the
+// account is ever abused, disabling one user row shuts it off.
+let sessionCookie = '';
+
+// Named for its target, not just "login" — there is already a login() further down that drives
+// the *supplier* sign-in with Playwright, and two hoisted declarations of the same name meant
+// the second silently won.
+async function loginToSosPos() {
+  const res = await fetch(SITE_URL + '/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email: SOS_USER, password: SOS_PASS }),
+  });
+  if (!res.ok) throw new Error(`login as ${SOS_USER} → HTTP ${res.status}`);
+  sessionCookie = (res.headers.getSetCookie ? res.headers.getSetCookie() : [])
+    .map(c => c.split(';')[0]).join('; ');
+  if (!sessionCookie) throw new Error('login succeeded but set no cookie');
+}
+
+async function api(method, path, body, retry = true) {
+  if (!sessionCookie) await loginToSosPos();
   const res = await fetch(SITE_URL + path, {
     method,
-    headers: { 'Content-Type': 'application/json', 'X-Key': INGEST_KEY },
+    headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
     body: body ? JSON.stringify(body) : undefined,
   });
+
+  // The session lasts seven days and a pull can start on day seven. One silent re-login rather
+  // than failing a run that was working a second ago.
+  if (res.status === 401 && retry) {
+    sessionCookie = '';
+    return api(method, path, body, false);
+  }
+
   const text = await res.text();
   let json;
   try { json = JSON.parse(text); }
@@ -155,9 +192,45 @@ async function api(method, path, body) {
   if (!res.ok) throw new Error(`${method} ${path} → ${json.error || res.status}`);
   return json;
 }
-const getConfig = () => api('GET', '/api/config');
-const postPrices = (source, results) => api('POST', '/api/ingest', { source, origin: 'willard', results });
-const postLog = (site, message) => api('POST', '/api/log', { origin: 'willard', site, message }).catch(() => {});
+
+const getConfig = () => api('GET', '/api/pricing/config');
+const postLog = (site, message) => { console.log(`[${site}] ${message}`); return Promise.resolve(); };
+
+// ---------------- Run reporting ----------------
+// SOS POS can't reach this container, so a "pull now" press parks a row and we claim it. The
+// counters go back so the panel can show progress instead of an indeterminate spinner.
+let activeRun = null;
+
+const claimRun = () => api('GET', '/api/pricing/run/next').then(r => r.run).catch(() => null);
+
+async function reportRun(patch) {
+  if (!activeRun) return;
+  try { await api('POST', `/api/pricing/run/${activeRun.id}`, patch); }
+  catch (e) { console.error('progress report failed:', e.message); }  // never kill a pull for this
+}
+
+async function postPrices(source, results) {
+  const out = await api('POST', '/api/pricing', {
+    prices: results.map(r => ({
+      device: r.device,
+      part: r.part,
+      grade: r.grade || '',
+      source,
+      price: r.price,
+      url: r.url || null,
+      matched_title: r.title || null,
+    })),
+  });
+
+  if (activeRun) {
+    // Every row in a batch is one cell, so the batch length IS the progress — no separate
+    // counter to drift out of step with what was actually written.
+    activeRun.cells_done += results.length;
+    activeRun.written += out.count || 0;
+    await reportRun({ cells_done: activeRun.cells_done, prices_written: activeRun.written });
+  }
+  return { written: out.count || 0 };
+}
 
 // ---------------- Matching (unpinned/fuzzy path only) ----------------
 const norm = s => String(s || '').toLowerCase().replace(/[^a-z0-9+ ]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -353,11 +426,25 @@ async function scrapeSite(browser, site, cfg) {
   }
 }
 
-async function runAll() {
-  console.log('=== PULL START', new Date().toISOString(), '===');
+async function runAll(run = null) {
+  console.log('=== PULL START', new Date().toISOString(), run ? `(run ${run.id})` : '(scheduled)', '===');
+  activeRun = run ? { id: run.id, cells_done: 0, written: 0 } : null;
+
   let cfg;
-  try { cfg = await getConfig(); }
-  catch (e) { console.error('Config fetch failed:', e.message); return; }
+  try {
+    cfg = await getConfig();
+  } catch (e) {
+    console.error('Config fetch failed:', e.message);
+    await reportRun({ status: 'failed', error: `could not read the config: ${e.message}` });
+    activeRun = null;
+    return;
+  }
+
+  // Reported up front so the panel shows a real fraction from the first batch rather than a bar
+  // that only becomes meaningful at the end.
+  const pinCount = (cfg.pins || []).length;
+  const fuzzCount = PULL_UNPINNED ? (cfg.devices || []).length * (cfg.queries || []).length : 0;
+  await reportRun({ cells_total: pinCount + fuzzCount, cells_done: 0 });
 
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
   try {
@@ -365,15 +452,25 @@ async function runAll() {
       if (!site.user || !site.pass) { console.log(`[${site.key}] skipped — no credentials`); continue; }
       await scrapeSite(browser, site, cfg);
     }
+    // "done" with nothing written is turned into a failure by the app, on purpose: an expired
+    // CrazyParts search token looks exactly like a working pull that finds nothing.
+    await reportRun({ status: 'done', prices_written: activeRun ? activeRun.written : 0 });
+  } catch (e) {
+    console.error('PULL FAILED:', e.message);
+    await reportRun({ status: 'failed', error: e.message.slice(0, 500) });
   } finally {
     await browser.close();
+    activeRun = null;
   }
   console.log('=== PULL END ===');
 }
 
-// ---------------- Scheduler: day/hour read live from config/settings.yml ----------------
+// ---------------- Scheduler: day/hour now read from SOS POS ----------------
 let lastRunDate = '';
-async function tick() {
+let busy = false;
+
+async function scheduleTick() {
+  if (busy) return;
   try {
     const cfg = await getConfig();
     const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
@@ -381,14 +478,33 @@ async function tick() {
     const today = now.toISOString().slice(0, 10);
     if (days[now.getDay()] === cfg.scheduleDay && now.getHours() >= (cfg.scheduleHour ?? 0) && lastRunDate !== today) {
       lastRunDate = today;
-      await runAll();
+      busy = true;
+      try { await runAll(); } finally { busy = false; }
     }
-  } catch (e) { console.error('tick error:', e.message); }
+  } catch (e) { console.error('schedule tick error:', e.message); }
+}
+
+// ---------------- Work queue: somebody pressed "Pull prices now" ----------------
+//
+// A minute is the delay between pressing the button and the bar starting to move. Fast enough
+// that the panel's "waiting for the puller to pick this up" message stays honest, slow enough
+// that an idle container is not hammering the app all day.
+async function workTick() {
+  if (busy) return;
+  const run = await claimRun();
+  if (!run) return;
+  console.log(`claimed run ${run.id} (requested by ${run.requested_by || 'the schedule'})`);
+  busy = true;
+  try { await runAll(run); } finally { busy = false; }
 }
 
 (async () => {
   if (process.env.RUN_NOW === '1') await runAll();
-  console.log(`Scheduler active — checking every 10 min. site=${SITE_URL} TZ=${process.env.TZ || 'system'} unpinned=${PULL_UNPINNED}`);
-  setInterval(tick, 10 * 60 * 1000);
-  tick();
+  console.log(
+    `Active — work check every 60s, schedule check every 10 min.\n` +
+    `  site=${SITE_URL} user=${SOS_USER} TZ=${process.env.TZ || 'system'} unpinned=${PULL_UNPINNED}`,
+  );
+  setInterval(workTick, 60 * 1000);
+  setInterval(scheduleTick, 10 * 60 * 1000);
+  scheduleTick();
 })();

@@ -45,21 +45,24 @@ services:
     image: ghcr.io/thvjq/parts-price-puller:latest
     container_name: ppp-scraper
     restart: unless-stopped
-    # Explicit env rather than env_file: the scraper has no business holding the site
-    # password. It needs the ingest key and the supplier login, nothing else.
+    # Explicit env rather than env_file: the scraper has no business holding every secret in
+    # the file. It needs its SOS POS service account and the supplier login, nothing else.
     environment:
       TZ: ${TZ:-Australia/Sydney}
-      # Internal hop — the scheduled pull never leaves the Docker network, so it does
-      # not need the public hostname or Cloudflare.
-      SITE_URL: http://web:8080
-      INGEST_KEY: ${INGEST_KEY:?set INGEST_KEY in .env}
+      # v3: prices, config and the work queue all live in SOS POS now. The old `web` service
+      # is still up as the rollback, but the scraper no longer talks to it.
+      SITE_URL: ${SOS_URL:?set SOS_URL in .env — the SOS POS base URL}
+      # The price-puller service account. A plain login, not an API key: SOS POS serves 26 live
+      # stores and a second auth path is a bigger risk than reusing the one already tested.
+      SOS_USER: ${SOS_USER:?set SOS_USER in .env}
+      SOS_PASS: ${SOS_PASS:?set SOS_PASS in .env}
       CP_USER: ${CP_USER:-}
       CP_PASS: ${CP_PASS:-}
       RUN_NOW: ${RUN_NOW:-}
       PULL_UNPINNED: ${PULL_UNPINNED:-}
     shm_size: 1gb          # Chromium needs more than the default 64MB
-    depends_on:
-      - web
+    # No longer depends on `web` — that service is kept running only as the rollback path
+    # until a pull has demonstrably worked against SOS POS.
 
   # Optional: publish the site through a Cloudflare Tunnel instead of exposing a port.
   #   docker compose --profile cloudflare up -d
