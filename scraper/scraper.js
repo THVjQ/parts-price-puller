@@ -165,8 +165,13 @@ async function loginToSosPos() {
     body: JSON.stringify({ email: SOS_USER, password: SOS_PASS }),
   });
   if (!res.ok) throw new Error(`login as ${SOS_USER} → HTTP ${res.status}`);
-  sessionCookie = (res.headers.getSetCookie ? res.headers.getSetCookie() : [])
-    .map(c => c.split(';')[0]).join('; ');
+  // getSetCookie() is the correct way to read multiple Set-Cookie headers, but it needs Node 19.7+
+  // and the Playwright base image's Node version is not ours to pin. Fall back to the single
+  // joined header, which is enough here — the app sets one cookie, sos_session.
+  const setCookie = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : [res.headers.get('set-cookie')].filter(Boolean);
+  sessionCookie = setCookie.map(c => String(c).split(';')[0]).join('; ');
   if (!sessionCookie) throw new Error('login succeeded but set no cookie');
 }
 
